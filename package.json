@@ -29,7 +29,7 @@
     "acorn": "^8.19.2",
     "acorn-walk": "^8.3.5",
     "clsx": "^2.1.1",
-    "lucide-react": "^0.510.0",
+    "lucide-react": "^1.94.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "tailwind-merge": "^3.5.0"
