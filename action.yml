@@ -19,7 +19,7 @@ inputs:
     required: false
     default: script-range.sarif
   upload-sarif:
-    description: Upload the SARIF report to GitHub code scanning (needs `security-events: write`).
+    description: "Upload the SARIF report to GitHub code scanning (needs `security-events: write`)."
     required: false
     default: "true"
   static-only:
