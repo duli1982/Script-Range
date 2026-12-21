@@ -1301,7 +1301,7 @@ export function executeEntry(options: {
         try {
           render = new RealFunction("__esc", "__str", "__vars", "__exports", compileTemplate(source)) as typeof render;
         } catch (error) {
-          throw new Error(`Template error: ${error instanceof Error ? error.message : String(error)}`);
+          throw new Error(`Template error: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
         }
         return htmlOutput(render(escapeHtml, toText, vars, hooks.exports));
       },

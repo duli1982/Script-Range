@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ButtonHTMLAttributes,
+  type ReactNode,
+} from "react";
 import {
   Bug,
   Check,
@@ -167,9 +175,41 @@ async function readDrop(transfer: DataTransfer): Promise<ImportedText[]> {
   return textsFromPairs(found);
 }
 
+/** Projects saved by an earlier visit, or null. Browser only. */
+function readStoredProjects(): Project[] | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Project[];
+    return Array.isArray(parsed) && parsed.length > 0 && parsed[0]?.source ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const subscribeNever = () => () => {};
+
+/**
+ * The page is prerendered, so the first render (on the server and during
+ * hydration) must use the built-in library. Once hydrated, the workbench is
+ * mounted again with whatever the browser has saved.
+ */
 export function RangeApp() {
-  const [projects, setProjects] = useState<Project[]>(() => createLibrary());
-  const [activeId, setActiveId] = useState(() => createLibrary()[0]?.id ?? "ledger");
+  const hydrated = useSyncExternalStore(
+    subscribeNever,
+    () => true,
+    () => false,
+  );
+  return hydrated ? (
+    <Workbench key="browser" stored={readStoredProjects()} hydrated />
+  ) : (
+    <Workbench key="prerender" stored={null} hydrated={false} />
+  );
+}
+
+function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: boolean }) {
+  const [projects, setProjects] = useState<Project[]>(() => stored ?? createLibrary());
+  const [activeId, setActiveId] = useState(() => (stored ?? createLibrary())[0]?.id ?? "ledger");
   const [tab, setTab] = useState<Tab>("findings");
   const [runs, setRuns] = useState<Record<string, ProjectRun>>({});
   const [busy, setBusy] = useState(false);
@@ -179,12 +219,18 @@ export function RangeApp() {
   const [traceEvents, setTraceEvents] = useState<TraceEvent[]>([]);
   const [traceLogs, setTraceLogs] = useState<LogLine[]>([]);
   const [formError, setFormError] = useState("");
-  const [pendingLine, setPendingLine] = useState<number | null>(null);
-  const [ready, setReady] = useState(false);
-  const [openPath, setOpenPath] = useState<string | null>(null);
+  // Line to jump to once the Source tab shows; consumed by the effect below.
+  const pendingLineRef = useRef<number | null>(null);
+  // The file open in the editor belongs to one project: switching projects
+  // falls back to that project's first file without an effect.
+  const [openSelection, setOpenSelection] = useState<{ projectId: string; path: string } | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  // execute() runs across awaits and needs the latest runs, not the ones
+  // captured when it started.
   const runsRef = useRef(runs);
-  runsRef.current = runs;
+  useEffect(() => {
+    runsRef.current = runs;
+  }, [runs]);
   const sourceRef = useRef<HTMLTextAreaElement>(null);
   const folderRef = useRef<HTMLInputElement>(null);
   const projectFileRef = useRef<HTMLInputElement>(null);
@@ -199,40 +245,28 @@ export function RangeApp() {
     }));
   }
 
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Project[];
-        if (Array.isArray(parsed) && parsed.length > 0 && parsed[0]?.source) {
-          setProjects(parsed);
-          setActiveId(parsed[0].id);
-        }
-      }
-    } catch {
-      /* keep the seeded range */
-    }
-    setReady(true);
-  }, []);
-
+  // Only the browser-mounted workbench saves: the prerendered one would
+  // overwrite the saved library with the built-in one.
+  const ready = hydrated;
   useEffect(() => {
     if (!ready) return;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
   }, [projects, ready]);
 
   const active = projects.find((project) => project.id === activeId) ?? projects[0];
+  const openPath = openSelection?.projectId === active?.id ? openSelection.path : null;
   const openFile = active?.files?.find((file) => file.path === openPath) ?? active?.files?.[0];
   const editorValue = openFile?.source ?? active?.source ?? "";
 
-  useEffect(() => {
-    setOpenPath(active?.files?.[0]?.path ?? null);
-  }, [active?.id]);
+  function setOpenPath(path: string) {
+    if (active) setOpenSelection({ projectId: active.id, path });
+  }
 
   useEffect(() => {
-    if (tab !== "source" || pendingLine == null) return;
-    focusLine(sourceRef.current, editorValue, pendingLine);
-    setPendingLine(null);
-  }, [tab, pendingLine, editorValue]);
+    if (tab !== "source" || pendingLineRef.current == null) return;
+    focusLine(sourceRef.current, editorValue, pendingLineRef.current);
+    pendingLineRef.current = null;
+  }, [tab, editorValue]);
 
   const staticById = useMemo(() => {
     const map: Record<string, Finding[]> = {};
@@ -727,6 +761,7 @@ export function RangeApp() {
                   );
                 })}
                 <TestDraft
+                  key={active.id}
                   functions={functions}
                   error={formError}
                   onAdd={(test) => {
@@ -781,6 +816,7 @@ export function RangeApp() {
                   }}
                 />
                 <AttackDraft
+                  key={active.id}
                   functions={functions}
                   onAdd={(attack) => {
                     setFormError("");
@@ -808,7 +844,7 @@ export function RangeApp() {
                             onClick={() => {
                               const spot = locateLine(active.files, item.line ?? 1);
                               if (spot) setOpenPath(spot.path);
-                              setPendingLine(spot?.line ?? item.line ?? 1);
+                              pendingLineRef.current = spot?.line ?? item.line ?? 1;
                               setTab("source");
                             }}
                           >
@@ -903,11 +939,15 @@ function previewArgs(args: unknown[]): string {
 
 function focusLine(el: HTMLTextAreaElement | null, source: string, line: number) {
   if (!el) return;
-  const index = source.split("\n").slice(0, Math.max(line - 1, 0)).join("\n").length;
+  const lines = source.split("\n");
+  const target = Math.min(Math.max(line, 1), lines.length);
+  // Start of the line: every earlier line plus its newline.
+  const start = lines.slice(0, target - 1).reduce((sum, text) => sum + text.length + 1, 0);
+  const end = start + (lines[target - 1]?.length ?? 0);
   requestAnimationFrame(() => {
     el.focus();
-    const pos = Math.min(index, el.value.length);
-    el.setSelectionRange(pos, pos);
+    // Select the whole line so it stands out.
+    el.setSelectionRange(Math.min(start, el.value.length), Math.min(end, el.value.length));
     el.scrollTop = Math.max(line - 3, 0) * 22;
   });
 }
@@ -1118,10 +1158,13 @@ function FixturePanel({
 }) {
   const [text, setText] = useState(() => JSON.stringify(project.fixture, null, 2));
   const [error, setError] = useState("");
-  useEffect(() => {
+  // When the fixture is replaced (another project, Apply, reset), show it.
+  const [shown, setShown] = useState(project.fixture);
+  if (shown !== project.fixture) {
+    setShown(project.fixture);
     setText(JSON.stringify(project.fixture, null, 2));
     setError("");
-  }, [project.id, project.fixture]);
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -1178,10 +1221,13 @@ function FixturePanel({
 function ManifestPanel({ project, onManifest }: { project: Project; onManifest: (manifest: Manifest) => void }) {
   const [text, setText] = useState(() => JSON.stringify(project.manifest, null, 2));
   const [error, setError] = useState("");
-  useEffect(() => {
+  // When the manifest is replaced (another project, Apply, reset), show it.
+  const [shown, setShown] = useState(project.manifest);
+  if (shown !== project.manifest) {
+    setShown(project.manifest);
     setText(JSON.stringify(project.manifest, null, 2));
     setError("");
-  }, [project.id, project.manifest]);
+  }
 
   return (
     <div className="flex flex-col gap-3">
@@ -1231,10 +1277,6 @@ function TestDraft({
   const [args, setArgs] = useState("[]");
   const [mode, setMode] = useState<"ok" | "returns" | "includes" | "error">("ok");
   const [value, setValue] = useState("");
-
-  useEffect(() => {
-    setEntry(functions[0] ?? "");
-  }, [functions]);
 
   return (
     <form
