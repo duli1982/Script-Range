@@ -33,7 +33,7 @@ jobs:
       - run: npm run build
       # Validates the Cloudflare deploy without credentials (works on forks).
       - run: npx cf deploy --prebuilt --dry-run
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cloudflare-build
           path: .cloudflare/output
