@@ -144,8 +144,50 @@ async function textsFromPairs(pairs: { path: string; file: File }[]): Promise<Im
   return entries;
 }
 
+/** Folders never worth reading: dependencies, VCS data, build output. */
+function skipFolder(name: string): boolean {
+  return name.startsWith(".") || ["node_modules", "dist", "build", "out", "coverage", "vendor"].includes(name);
+}
+
+/** The parts of the File System Access API used here (Chromium only, not in lib.dom). */
+interface DirHandle {
+  kind: "directory";
+  name: string;
+  values(): AsyncIterable<DirHandle | FileHandle>;
+}
+interface FileHandle {
+  kind: "file";
+  name: string;
+  getFile(): Promise<File>;
+}
+type DirectoryPicker = (options?: { id?: string; mode?: "read" }) => Promise<DirHandle>;
+
+function directoryPicker(): DirectoryPicker | null {
+  const picker = (window as unknown as { showDirectoryPicker?: DirectoryPicker }).showDirectoryPicker;
+  // Not available inside iframes on some browsers, and not at all in Firefox/Safari.
+  return typeof picker === "function" && window.self === window.top ? picker.bind(window) : null;
+}
+
+/**
+ * Reads only Apps Script files from a picked folder and never descends into
+ * skipped folders, so a project with node_modules stays fast. Nothing leaves
+ * the browser.
+ */
+async function readDirectory(dir: DirHandle, prefix: string): Promise<ImportedText[]> {
+  const found: ImportedText[] = [];
+  for await (const child of dir.values()) {
+    const path = `${prefix}${child.name}`;
+    if (child.kind === "directory") {
+      if (!skipFolder(child.name)) found.push(...(await readDirectory(child, `${path}/`)));
+    } else if (isRangeFile(path)) {
+      found.push({ path, text: await (await child.getFile()).text() });
+    }
+  }
+  return found;
+}
+
 async function walkEntry(entry: FileSystemEntry, prefix: string): Promise<{ path: string; file: File }[]> {
-  if (entry.name === "node_modules" || entry.name === ".git" || entry.name.startsWith(".")) return [];
+  if (entry.isDirectory ? skipFolder(entry.name) : entry.name.startsWith(".")) return [];
   if (entry.isFile) {
     const file = await new Promise<File>((resolve, reject) => {
       (entry as FileSystemFileEntry).file(resolve, reject);
@@ -308,10 +350,34 @@ function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: b
     const entries: ImportedText[] = [];
     for (const file of list) {
       const path = (file.webkitRelativePath || file.name).replace(/\\/g, "/");
-      if (!isRangeFile(path)) continue;
+      if (!isRangeFile(path) || path.split("/").slice(0, -1).some(skipFolder)) continue;
       entries.push({ path, text: await file.text() });
     }
     await importEntries(entries);
+  }
+
+  /**
+   * Chromium's folder <input> warns "Upload N files to this site?" and counts
+   * node_modules too, though nothing is uploaded. The directory picker asks
+   * only to view the folder, and lets us skip dependency folders. Other
+   * browsers keep the <input>.
+   */
+  async function pickFolder() {
+    const picker = directoryPicker();
+    if (!picker) {
+      folderRef.current?.click();
+      return;
+    }
+    try {
+      const dir = await picker({ id: "script-range-folder", mode: "read" });
+      setStatus(`Reading ${dir.name}…`);
+      await importEntries(await readDirectory(dir, `${dir.name}/`));
+      setStatus("");
+    } catch (error) {
+      setStatus("");
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      setFormError(error instanceof Error ? `Could not read that folder: ${error.message}` : "Could not read that folder");
+    }
   }
 
   function patchProject(id: string, patch: Partial<Project>, keepRun = false) {
@@ -498,7 +564,7 @@ function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: b
               <button
                 type="button"
                 className="inline-flex h-11 items-center gap-1 rounded-lg px-2 text-sm text-primary"
-                onClick={() => folderRef.current?.click()}
+                onClick={() => void pickFolder()}
               >
                 <FolderUp className="size-4" aria-hidden="true" />
                 Folder
