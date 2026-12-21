@@ -43,6 +43,9 @@ import type {
 } from "@/lib/gas/types";
 
 const STORAGE_KEY = "script-range-v1";
+/** Set once the user ticks "Don't show this again" on the folder explainer. */
+const FOLDER_INFO_KEY = "script-range-folder-info";
+const STARTER_COUNT = createLibrary().length;
 
 const DETECTORS: { id: DetectorId; label: string }[] = [
   { id: "xss", label: "Reflected HTML" },
@@ -256,7 +259,9 @@ function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: b
   const [runs, setRuns] = useState<Record<string, ProjectRun>>({});
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
-  const [armReset, setArmReset] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  const [folderInfoOpen, setFolderInfoOpen] = useState(false);
+  const [skipFolderInfo, setSkipFolderInfo] = useState(false);
   const [traceTitle, setTraceTitle] = useState("Last run");
   const [traceEvents, setTraceEvents] = useState<TraceEvent[]>([]);
   const [traceLogs, setTraceLogs] = useState<LogLine[]>([]);
@@ -290,6 +295,7 @@ function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: b
   // Only the browser-mounted workbench saves: the prerendered one would
   // overwrite the saved library with the built-in one.
   const ready = hydrated;
+  const hasDirectoryPicker = hydrated && directoryPicker() !== null;
   useEffect(() => {
     if (!ready) return;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
@@ -362,7 +368,12 @@ function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: b
    * only to view the folder, and lets us skip dependency folders. Other
    * browsers keep the <input>.
    */
-  async function pickFolder() {
+  function pickFolder() {
+    if (localStorage.getItem(FOLDER_INFO_KEY) === "seen") void openFolderPicker();
+    else setFolderInfoOpen(true);
+  }
+
+  async function openFolderPicker() {
     const picker = directoryPicker();
     if (!picker) {
       folderRef.current?.click();
@@ -564,7 +575,7 @@ function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: b
               <button
                 type="button"
                 className="inline-flex h-11 items-center gap-1 rounded-lg px-2 text-sm text-primary"
-                onClick={() => void pickFolder()}
+                onClick={pickFolder}
               >
                 <FolderUp className="size-4" aria-hidden="true" />
                 Folder
@@ -636,23 +647,79 @@ function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: b
             <button
               type="button"
               className="h-11 text-sm text-muted underline-offset-4 hover:text-fg hover:underline"
-              onClick={() => {
-                if (!armReset) {
-                  setArmReset(true);
-                  return;
-                }
-                const fresh = createLibrary();
-                setProjects(fresh);
-                setActiveId(fresh[0]?.id ?? "ledger");
-                setRuns({});
-                setArmReset(false);
-                localStorage.removeItem(STORAGE_KEY);
-              }}
+              onClick={() => setResetOpen(true)}
             >
               <RotateCcw className="mr-1 inline size-4" aria-hidden="true" />
-              {armReset ? "Confirm reset to the starter range" : "Reset range"}
+              Reset range
             </button>
           </div>
+          <AppDialog
+            open={resetOpen}
+            title="Reset to the starter range?"
+            icon={<RotateCcw className="size-5" />}
+            tone="danger"
+            confirmLabel="Reset range"
+            onClose={() => setResetOpen(false)}
+            onConfirm={() => {
+              const fresh = createLibrary();
+              setProjects(fresh);
+              setActiveId(fresh[0]?.id ?? "ledger");
+              setRuns({});
+              setResetOpen(false);
+              localStorage.removeItem(STORAGE_KEY);
+            }}
+          >
+            <p>
+              This removes the {projects.length} project{projects.length === 1 ? "" : "s"} in your library, with their
+              tests, attacks and results, and brings back the {STARTER_COUNT} built-in examples.
+            </p>
+            <p>It cannot be undone. Use Export first to keep a copy.</p>
+          </AppDialog>
+          <AppDialog
+            open={folderInfoOpen}
+            title="Open an Apps Script folder"
+            icon={<FolderUp className="size-5" />}
+            confirmLabel="Choose folder"
+            onClose={() => setFolderInfoOpen(false)}
+            onConfirm={() => {
+              if (skipFolderInfo) localStorage.setItem(FOLDER_INFO_KEY, "seen");
+              setFolderInfoOpen(false);
+              void openFolderPicker();
+            }}
+          >
+            <p>
+              Script Range reads the folder <strong className="font-medium text-fg">inside this page</strong>. Nothing
+              is uploaded: there is no server to upload to.
+            </p>
+            <ul className="flex flex-col gap-1.5">
+              <li className="flex gap-2">
+                <Check className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+                <span>
+                  Only <code className="font-mono text-xs text-fg">.gs</code>, <code className="font-mono text-xs text-fg">.js</code>,{" "}
+                  <code className="font-mono text-xs text-fg">.html</code> and{" "}
+                  <code className="font-mono text-xs text-fg">appsscript.json</code> are read.
+                </span>
+              </li>
+              <li className="flex gap-2">
+                <Check className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+                <span>node_modules, .git, dist and build folders are skipped.</span>
+              </li>
+            </ul>
+            <p className="rounded-lg border border-border bg-bg px-3 py-2">
+              {hasDirectoryPicker
+                ? "Next, your browser asks to “view and copy files” in the folder you pick. That is its standard wording for any site; choose Allow."
+                : "Next, your browser may call this an upload and count every file. That is its standard wording; nothing leaves this page."}
+            </p>
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 text-fg">
+              <input
+                type="checkbox"
+                checked={skipFolderInfo}
+                onChange={(event) => setSkipFolderInfo(event.target.checked)}
+                className="size-4 accent-primary"
+              />
+              Don’t show this again
+            </label>
+          </AppDialog>
         </aside>
 
         <main className="min-w-0 max-w-full px-4 py-4 lg:col-span-9 lg:px-6 lg:py-5">
@@ -1048,6 +1115,84 @@ function Button({
     >
       {children}
     </button>
+  );
+}
+
+/**
+ * The range's own modal, in its own colours. A native <dialog> opened with
+ * showModal() gives focus trapping, Escape to close and an inert page for
+ * free. Use it for every confirmation the tool owns; browser and OS prompts
+ * (file pickers, permission asks, downloads) cannot be styled by a page.
+ */
+function AppDialog({
+  open,
+  title,
+  icon,
+  children,
+  confirmLabel,
+  tone = "primary",
+  onConfirm,
+  onClose,
+}: {
+  open: boolean;
+  title: string;
+  icon?: ReactNode;
+  children: ReactNode;
+  confirmLabel: string;
+  tone?: "primary" | "danger";
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    if (open && !dialog.open) dialog.showModal();
+    if (!open && dialog.open) dialog.close();
+  }, [open]);
+
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby="app-dialog-title"
+      onClose={onClose}
+      onClick={(event) => {
+        // A click on the backdrop lands on the <dialog> itself.
+        if (event.target === event.currentTarget) onClose();
+      }}
+      className="m-auto w-[min(32rem,calc(100vw-2rem))] rounded-xl border border-border bg-surface p-0 text-fg shadow-2xl backdrop:bg-black/70 backdrop:backdrop-blur-sm"
+    >
+      <div className="flex flex-col gap-4 p-6">
+        <div className="flex items-start gap-3">
+          {icon ? (
+            <span
+              className={cn(
+                "grid size-10 shrink-0 place-items-center rounded-lg border",
+                tone === "danger" ? "border-accent/40 bg-accent/10 text-accent" : "border-primary/40 bg-primary/10 text-primary",
+              )}
+              aria-hidden="true"
+            >
+              {icon}
+            </span>
+          ) : null}
+          <h2 id="app-dialog-title" className="pt-1.5 text-lg font-semibold text-balance">
+            {title}
+          </h2>
+        </div>
+        <div className="flex flex-col gap-3 text-sm text-pretty text-muted">{children}</div>
+        <div className="flex flex-wrap justify-end gap-2 pt-1">
+          <Button onClick={onClose}>Cancel</Button>
+          <Button
+            variant="primary"
+            autoFocus
+            className={tone === "danger" ? "bg-accent text-accent-ink hover:bg-accent/90" : undefined}
+            onClick={onConfirm}
+          >
+            {confirmLabel}
+          </Button>
+        </div>
+      </div>
+    </dialog>
   );
 }
 
