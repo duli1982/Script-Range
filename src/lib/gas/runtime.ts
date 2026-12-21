@@ -1,6 +1,50 @@
 import type { Fixture, Outcome, SessionIdentity, TraceEvent } from "./types.ts";
+import { functionPrototypes } from "./sandbox-lockdown.ts";
 
+/** Max calls into the fake Google services per case. */
 const BUDGET = 80_000;
+/**
+ * Wall-clock limit per case, checked on every service call. Pure-JavaScript
+ * loops that never call a service are stopped by the page terminating the
+ * worker (see run-client.ts), which waits a little longer than this.
+ */
+export const TIME_BUDGET_MS = 2_500;
+
+/**
+ * Captured at module load, before the worker's lockdown replaces the global:
+ * the runtime compiles the user's script with this; user code only ever sees
+ * the tracked stand-ins.
+ */
+const RealFunction = Function;
+
+/** `import()` is syntax, so it cannot be shadowed — refuse it up front. */
+const DYNAMIC_IMPORT = /\bimport\s*\(/;
+
+type Restore = () => void;
+
+/**
+ * Point every way of reaching eval / the Function constructor at the tracked
+ * versions for the duration of one run: the bare names (handled by parameter
+ * shadowing), `globalThis.eval` / `globalThis.Function` / `this.eval`, and the
+ * `.constructor` of function, async function, generator and async generator
+ * prototypes (`({}).constructor.constructor`, `(async()=>{}).constructor`).
+ */
+function trapCodeGates(tracked: { eval: unknown; Function: unknown }): Restore {
+  const saved: { target: object; key: string; descriptor: PropertyDescriptor | undefined }[] = [];
+  const swap = (target: object, key: string, value: unknown) => {
+    saved.push({ target, key, descriptor: Object.getOwnPropertyDescriptor(target, key) });
+    Object.defineProperty(target, key, { value, writable: true, configurable: true, enumerable: false });
+  };
+  swap(globalThis, "eval", tracked.eval);
+  swap(globalThis, "Function", tracked.Function);
+  for (const proto of functionPrototypes()) swap(proto, "constructor", tracked.Function);
+  return () => {
+    for (const { target, key, descriptor } of saved.reverse()) {
+      if (descriptor) Object.defineProperty(target, key, descriptor);
+      else delete (target as Record<string, unknown>)[key];
+    }
+  };
+}
 
 function cloneFixture(fixture: Fixture): Fixture {
   return structuredClone(fixture);
@@ -148,10 +192,12 @@ export function executeEntry(options: {
   const evalCodes: string[] = [];
   let steps = 0;
   let evalCalls = 0;
+  const deadline = Date.now() + TIME_BUDGET_MS;
 
   function tick() {
     steps += 1;
     if (steps > BUDGET) throw new Error("Stopped: instruction budget exceeded");
+    if (Date.now() > deadline) throw new Error(`Stopped: ran longer than ${TIME_BUDGET_MS} ms`);
   }
 
   function note(service: string, method: string, args: unknown[]) {
@@ -939,8 +985,26 @@ return __rangeUser(__rangeArgs);
   });
 
   try {
-    const compiled = new Function(...names, body);
-    const returned = compiled(...values);
+    // Deliberately matches inside comments and strings too: a smarter check
+    // that skips comments can be fooled (`"http://" + import(…)`), and real
+    // Apps Script projects almost never contain this text.
+    const importAt = options.source.search(DYNAMIC_IMPORT);
+    if (importAt >= 0) {
+      const line = options.source.slice(0, importAt).split("\n").length;
+      throw new Error(
+        `Blocked: dynamic import() is not available in Apps Script (line ${line}; remove "import(" even from comments)`,
+      );
+    }
+    const compiled = new RealFunction(...names, body);
+    const restore = trapCodeGates({ eval: trackedEval, Function: TrackedFunction });
+    let returned: unknown;
+    try {
+      // toPlain stays inside the trapped window: it calls getters and methods
+      // on the returned object, which is user code too.
+      returned = toPlain(compiled(...values));
+    } finally {
+      restore();
+    }
     const sheetsNow = structuredClone(state.sheets);
     const propsNow = structuredClone(state.properties);
     const mutated =
@@ -954,7 +1018,7 @@ return __rangeUser(__rangeArgs);
     return {
       ...outcomeBase(),
       ok: true,
-      returned: toPlain(returned),
+      returned,
       sheets: sheetsNow,
       properties: propsNow,
       events: structuredClone(state.events),

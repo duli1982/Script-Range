@@ -1,4 +1,34 @@
-import type { AttackCase, CaseResult, Fixture, Project, SessionIdentity, TestCase } from "./types.ts";
+import { runCase } from "./evaluate.ts";
+import type { AttackCase, CaseResult, Fixture, Outcome, Project, SessionIdentity, TestCase } from "./types.ts";
+
+/** An outcome for a case that never produced one (timed out, sandbox died). */
+export function emptyOutcome(error: string): Outcome {
+  return {
+    ok: false,
+    returned: null,
+    error,
+    trace: [],
+    logs: [],
+    sheets: {},
+    properties: {},
+    emails: [],
+    fetches: [],
+    shares: [],
+    events: [],
+    files: [],
+    evalCalls: 0,
+    evalCodes: [],
+    mutated: false,
+  };
+}
+
+/**
+ * A case the sandbox could not finish. It never counts as passing: a test did
+ * not prove its expectation, and an attack was not shown to be refused.
+ */
+export function failedResult(item: JobCase, detail: string): CaseResult {
+  return { id: item.id, kind: item.kind, pass: false, detail, outcome: emptyOutcome(detail) };
+}
 
 export type JobCase =
   | ({ kind: "test" } & TestCase)
