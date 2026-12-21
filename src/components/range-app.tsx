@@ -76,6 +76,23 @@ function sortFindings(items: Finding[]): Finding[] {
   return [...items].sort((a, b) => RANK[a.severity] - RANK[b.severity] || a.title.localeCompare(b.title));
 }
 
+/** One note per Apps Script API the range could not run, naming the cases it cut short. */
+function unsupportedFindings(results: CaseResult[]): Finding[] {
+  const byApi = new Map<string, string[]>();
+  for (const result of results) {
+    for (const api of result.outcome.unsupported ?? []) byApi.set(api, [...(byApi.get(api) ?? []), result.id]);
+  }
+  return [...byApi].map(([api, cases]) => ({
+    id: `range-unsupported-${api}`,
+    rule: "unsupported-api",
+    severity: "low" as const,
+    title: `${api}() is not simulated`,
+    detail: `Stopped ${cases.length} case${cases.length === 1 ? "" : "s"} (${cases.slice(0, 4).join(", ")}${cases.length > 4 ? ", …" : ""}). Results for those cases are incomplete.`,
+    fix: "Test this path in a real Apps Script project, or open an issue so the range can mock it.",
+    source: "dynamic" as const,
+  }));
+}
+
 async function textsFromPairs(pairs: { path: string; file: File }[]): Promise<ImportedText[]> {
   const entries: ImportedText[] = [];
   for (const pair of pairs) {
@@ -175,7 +192,9 @@ export function RangeApp() {
 
   const staticById = useMemo(() => {
     const map: Record<string, Finding[]> = {};
-    for (const project of projects) map[project.id] = analyzeSource(project.source, project.manifest);
+    for (const project of projects) {
+      map[project.id] = analyzeSource(project.source, project.manifest, htmlFilesOf(project.files));
+    }
     return map;
   }, [projects]);
 
@@ -257,7 +276,11 @@ export function RangeApp() {
         next[project.id] = {
           tests,
           attacks,
-          findings: sortFindings([...analyzeSource(project.source, project.manifest), ...dynamic]),
+          findings: sortFindings([
+            ...analyzeSource(project.source, project.manifest, htmlFilesOf(project.files)),
+            ...dynamic,
+            ...unsupportedFindings([...tests, ...attacks]),
+          ]),
         };
         setRuns({ ...next });
         if (project.id === (active?.id ?? "")) {
@@ -592,6 +615,9 @@ export function RangeApp() {
 
             {tab === "tests" ? (
               <div className="flex flex-col gap-3">
+                {run && run.tests.length + run.attacks.length > 0 ? (
+                  <Coverage source={active.source} results={[...run.tests, ...run.attacks]} />
+                ) : null}
                 {active.tests.length === 0 ? <Empty>No tests yet. Add one below, then run them.</Empty> : null}
                 {active.tests.map((test) => {
                   const result = run?.tests.find((item) => item.id === test.id);
@@ -824,6 +850,33 @@ function SeverityBadge({ severity }: { severity: Severity }) {
     >
       {severity}
     </span>
+  );
+}
+
+/** Which top-level functions any test or attack actually ran. */
+function Coverage({ source, results }: { source: string; results: CaseResult[] }) {
+  const all = listFunctions(source);
+  if (all.length === 0) return null;
+  const ran = new Set(results.flatMap((result) => result.outcome.called ?? []));
+  const missed = all.filter((name) => !ran.has(name));
+  const percent = Math.round(((all.length - missed.length) / all.length) * 100);
+  return (
+    <div className="rounded-lg border border-border px-4 py-3 text-sm">
+      <div className="flex items-center justify-between gap-3">
+        <span className="font-medium">Function coverage</span>
+        <span className="font-mono">
+          {all.length - missed.length}/{all.length} · {percent}%
+        </span>
+      </div>
+      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-border" aria-hidden>
+        <div className="h-full bg-foreground" style={{ width: `${percent}%` }} />
+      </div>
+      {missed.length > 0 ? (
+        <p className="mt-2 text-muted">
+          Never ran: <span className="font-mono">{missed.join(", ")}</span>
+        </p>
+      ) : null}
+    </div>
   );
 }
 

@@ -19,6 +19,10 @@ export function emptyOutcome(error: string): Outcome {
     evalCalls: 0,
     evalCodes: [],
     mutated: false,
+    triggers: [],
+    unsupported: [],
+    called: [],
+    trashed: [],
   };
 }
 

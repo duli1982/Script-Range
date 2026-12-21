@@ -11,6 +11,8 @@ describe("script range", () => {
     for (const project of projects) {
       for (const test of project.tests) {
         const result = runCase(project.source, project.fixture, project.session, test, "test");
+        // Results cross a worker boundary: they must survive postMessage.
+        assert.doesNotThrow(() => structuredClone(result));
         assert.equal(result.pass, true, `${project.id}/${test.id}: ${result.detail}`);
       }
     }
@@ -20,6 +22,7 @@ describe("script range", () => {
     for (const project of projects) {
       for (const attack of project.attacks) {
         const result = runCase(project.source, project.fixture, project.session, attack, "attack");
+        assert.doesNotThrow(() => structuredClone(result));
         const shouldHold = attack.id.startsWith("defended-");
         assert.equal(
           result.pass,
