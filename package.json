@@ -32,7 +32,7 @@
     "@tanstack/react-start": "^1.168.60",
     "acorn": "^8.19.2",
     "clsx": "^2.1.1",
-    "lucide-react": "^0.510.0",
+    "lucide-react": "^1.94.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "tailwind-merge": "^3.5.0"
