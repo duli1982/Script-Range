@@ -3,7 +3,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type ButtonHTMLAttributes,
   type ReactNode,
 } from "react";
@@ -20,9 +19,11 @@ import {
   ScrollText,
   ShieldAlert,
   SquarePlay,
+  TriangleAlert,
   Upload,
 } from "lucide-react";
 import { cn } from "@/lib/cn";
+import { describeSaveError, LEGACY_STORAGE_KEY, loadLibrary, saveLibrary } from "@/lib/library-store";
 import { analyzeSource, listFunctions } from "@/lib/gas/analyze";
 import { attackSurface, generateAttacks, type EntryPoint } from "@/lib/gas/autopwn";
 import { bundleScripts, htmlFilesOf, isRangeFile, locateLine, projectsFromTree, type ImportedText } from "@/lib/gas/import-folder";
@@ -42,7 +43,6 @@ import type {
   TraceEvent,
 } from "@/lib/gas/types";
 
-const STORAGE_KEY = "script-range-v1";
 /** Set once the user ticks "Don't show this again" on the folder explainer. */
 const FOLDER_INFO_KEY = "script-range-folder-info";
 const STARTER_COUNT = createLibrary().length;
@@ -220,33 +220,24 @@ async function readDrop(transfer: DataTransfer): Promise<ImportedText[]> {
   return textsFromPairs(found);
 }
 
-/** Projects saved by an earlier visit, or null. Browser only. */
-function readStoredProjects(): Project[] | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Project[];
-    return Array.isArray(parsed) && parsed.length > 0 && parsed[0]?.source ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-const subscribeNever = () => () => {};
-
 /**
  * The page is prerendered, so the first render (on the server and during
- * hydration) must use the built-in library. Once hydrated, the workbench is
- * mounted again with whatever the browser has saved.
+ * hydration) uses the built-in library. Once the browser's saved library has
+ * loaded from IndexedDB, the workbench is mounted again with it.
  */
 export function RangeApp() {
-  const hydrated = useSyncExternalStore(
-    subscribeNever,
-    () => true,
-    () => false,
-  );
-  return hydrated ? (
-    <Workbench key="browser" stored={readStoredProjects()} hydrated />
+  const [loaded, setLoaded] = useState<{ projects: Project[] | null } | null>(null);
+  useEffect(() => {
+    let live = true;
+    void loadLibrary().then((projects) => {
+      if (live) setLoaded({ projects });
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+  return loaded ? (
+    <Workbench key="browser" stored={loaded.projects} hydrated />
   ) : (
     <Workbench key="prerender" stored={null} hydrated={false} />
   );
@@ -296,9 +287,23 @@ function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: b
   // overwrite the saved library with the built-in one.
   const ready = hydrated;
   const hasDirectoryPicker = hydrated && directoryPicker() !== null;
+  // A failed save must never take the page down: it becomes a notice, and the
+  // library keeps working until the tab closes.
+  const [saveError, setSaveError] = useState("");
   useEffect(() => {
     if (!ready) return;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
+    let live = true;
+    saveLibrary(projects).then(
+      () => {
+        if (live) setSaveError("");
+      },
+      (error: unknown) => {
+        if (live) setSaveError(describeSaveError(error));
+      },
+    );
+    return () => {
+      live = false;
+    };
   }, [projects, ready]);
 
   const active = projects.find((project) => project.id === activeId) ?? projects[0];
@@ -666,7 +671,8 @@ function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: b
               setActiveId(fresh[0]?.id ?? "ledger");
               setRuns({});
               setResetOpen(false);
-              localStorage.removeItem(STORAGE_KEY);
+              // The save effect stores the fresh library; drop any pre-IndexedDB copy too.
+              localStorage.removeItem(LEGACY_STORAGE_KEY);
             }}
           >
             <p>
@@ -723,6 +729,19 @@ function Workbench({ stored, hydrated }: { stored: Project[] | null; hydrated: b
         </aside>
 
         <main className="min-w-0 max-w-full px-4 py-4 lg:col-span-9 lg:px-6 lg:py-5">
+          {saveError ? (
+            <div
+              role="status"
+              className="mb-4 flex items-start gap-3 rounded-lg border border-accent/40 bg-accent/10 px-4 py-3 text-sm text-pretty"
+            >
+              <TriangleAlert className="mt-0.5 size-4 shrink-0 text-accent" aria-hidden="true" />
+              <p className="text-fg">
+                Your library could not be saved in this browser: {saveError}. Everything still works until you close
+                this tab. Use <strong className="font-medium">Export</strong> to keep a copy, or remove projects you
+                no longer need.
+              </p>
+            </div>
+          ) : null}
           <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
             <div className="min-w-0">
               <p className="font-mono text-xs tracking-widest text-muted uppercase">
