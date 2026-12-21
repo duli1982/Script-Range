@@ -3,18 +3,23 @@ import {
   Bug,
   Check,
   Crosshair,
+  Download,
   FileJson,
+  FileText,
   FolderUp,
   Plus,
   RotateCcw,
   ScrollText,
   ShieldAlert,
   SquarePlay,
+  Upload,
 } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { analyzeSource, listFunctions } from "@/lib/gas/analyze";
+import { attackSurface, generateAttacks, type EntryPoint } from "@/lib/gas/autopwn";
 import { bundleScripts, htmlFilesOf, isRangeFile, locateLine, projectsFromTree, type ImportedText } from "@/lib/gas/import-folder";
 import { blankProject, createLibrary } from "@/lib/gas/library";
+import { dedupeFindings, parseProjectFile, toMarkdown, toProjectFile, toSarif, type ProjectReport } from "@/lib/gas/report";
 import { casesFor } from "@/lib/gas/run-job";
 import type {
   AttackCase,
@@ -41,6 +46,12 @@ const DETECTORS: { id: DetectorId; label: string }[] = [
   { id: "unauth-mutation", label: "Anonymous write" },
   { id: "secret-log", label: "Secret in the log" },
   { id: "formula-injection", label: "Formula injection" },
+  { id: "clickjacking", label: "Clickjacking (ALLOWALL)" },
+  { id: "oauth-token-leak", label: "OAuth token leak" },
+  { id: "trigger-install", label: "Trigger installed by caller" },
+  { id: "mail-flood", label: "Mail flood" },
+  { id: "open-redirect", label: "Open redirect" },
+  { id: "exfil", label: "Data sent to another host" },
 ];
 
 const SERVICES = [
@@ -74,6 +85,28 @@ const RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3
 
 function sortFindings(items: Finding[]): Finding[] {
   return [...items].sort((a, b) => RANK[a.severity] - RANK[b.severity] || a.title.localeCompare(b.title));
+}
+
+/** Save text as a file in the browser. Nothing leaves the page. */
+function download(name: string, type: string, text: string) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name.replace(/[\\/:*?"<>|]+/g, "-");
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function HeaderLink({ children, onClick }: { children: ReactNode; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="inline-flex h-11 items-center gap-1 rounded-lg px-2 text-sm text-primary hover:bg-surface-2"
+    >
+      {children}
+    </button>
+  );
 }
 
 /** One note per Apps Script API the range could not run, naming the cases it cut short. */
@@ -154,6 +187,17 @@ export function RangeApp() {
   runsRef.current = runs;
   const sourceRef = useRef<HTMLTextAreaElement>(null);
   const folderRef = useRef<HTMLInputElement>(null);
+  const projectFileRef = useRef<HTMLInputElement>(null);
+
+  /** Report input per project: the last run when there is one, else the static scan. */
+  function reportsFor(list: Project[]): ProjectReport[] {
+    return list.map((project) => ({
+      project,
+      findings: findingsFor(project.id),
+      tests: runs[project.id]?.tests ?? [],
+      attacks: runs[project.id]?.attacks ?? [],
+    }));
+  }
 
   useEffect(() => {
     try {
@@ -276,11 +320,13 @@ export function RangeApp() {
         next[project.id] = {
           tests,
           attacks,
-          findings: sortFindings([
-            ...analyzeSource(project.source, project.manifest, htmlFilesOf(project.files)),
-            ...dynamic,
-            ...unsupportedFindings([...tests, ...attacks]),
-          ]),
+          findings: sortFindings(
+            dedupeFindings([
+              ...analyzeSource(project.source, project.manifest, htmlFilesOf(project.files)),
+              ...dynamic,
+              ...unsupportedFindings([...tests, ...attacks]),
+            ]),
+          ),
         };
         setRuns({ ...next });
         if (project.id === (active?.id ?? "")) {
@@ -349,6 +395,49 @@ export function RangeApp() {
             <SquarePlay className="size-4" aria-hidden="true" />
             {busy ? status || "Running" : "Run all"}
           </Button>
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Reports and project files">
+            <HeaderLink onClick={() => download("script-range-report.md", "text/markdown", toMarkdown(reportsFor(projects)))}>
+              <FileText className="size-4" aria-hidden="true" />
+              Report
+            </HeaderLink>
+            <HeaderLink
+              onClick={() => download("script-range.sarif", "application/sarif+json", toSarif(reportsFor(projects)))}
+            >
+              <FileJson className="size-4" aria-hidden="true" />
+              SARIF
+            </HeaderLink>
+            <HeaderLink onClick={() => download(`${active.name || "project"}.range.json`, "application/json", toProjectFile([active]))}>
+              <Download className="size-4" aria-hidden="true" />
+              Export
+            </HeaderLink>
+            <HeaderLink onClick={() => projectFileRef.current?.click()}>
+              <Upload className="size-4" aria-hidden="true" />
+              Open
+            </HeaderLink>
+            <input
+              ref={projectFileRef}
+              type="file"
+              accept=".json,application/json"
+              className="sr-only"
+              aria-label="Open a Script Range project file"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (!file) return;
+                void file.text().then((text) => {
+                  try {
+                    const opened = parseProjectFile(text);
+                    setProjects((current) => [...opened, ...current]);
+                    setActiveId(opened[0]?.id ?? activeId);
+                    setTab("findings");
+                    setFormError("");
+                  } catch (error) {
+                    setFormError(error instanceof Error ? error.message : "Could not open that file");
+                  }
+                });
+              }}
+            />
+          </div>
         </div>
       </header>
 
@@ -674,6 +763,23 @@ export function RangeApp() {
                     />
                   );
                 })}
+                <AutoPentest
+                  results={run?.attacks.filter((item) => item.id.startsWith("auto-")) ?? []}
+                  surface={attackSurface(active, htmlFilesOf(active.files) ?? {})}
+                  onTrace={(result) => {
+                    rememberTrace(result.id, result);
+                    setTab("trace");
+                  }}
+                  onKeep={(result) => {
+                    const generated = generateAttacks(active, htmlFilesOf(active.files) ?? {}).find(
+                      (attack) => attack.id === result.id,
+                    );
+                    if (!generated) return;
+                    patchProject(active.id, {
+                      attacks: [...active.attacks, { ...generated, id: generated.id.replace(/^auto-/, "kept-") }],
+                    });
+                  }}
+                />
                 <AttackDraft
                   functions={functions}
                   onAdd={(attack) => {
@@ -850,6 +956,82 @@ function SeverityBadge({ severity }: { severity: Severity }) {
     >
       {severity}
     </span>
+  );
+}
+
+/**
+ * Results of the generated attacks: the entry points found, a count, and
+ * every exploited case. Defended ones are only counted; there can be dozens.
+ */
+function AutoPentest({
+  results,
+  surface,
+  onTrace,
+  onKeep,
+}: {
+  results: CaseResult[];
+  surface: EntryPoint[];
+  onTrace: (result: CaseResult) => void;
+  onKeep: (result: CaseResult) => void;
+}) {
+  const exploited = results.filter((result) => !result.pass);
+  // One card per hole: the first case that proved it, plus how many more did.
+  const groups = new Map<string, CaseResult[]>();
+  for (const result of exploited) {
+    const key = result.finding?.rule ?? result.id;
+    groups.set(key, [...(groups.get(key) ?? []), result]);
+  }
+  return (
+    <section className="rounded-lg border border-border px-4 py-3 text-sm" aria-labelledby="auto-pentest-title">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 id="auto-pentest-title" className="font-medium">
+          Auto-pentest
+        </h3>
+        <span className="font-mono text-xs text-muted">
+          {results.length === 0
+            ? "runs with Pentest"
+            : `${results.length - exploited.length}/${results.length} generated attacks held`}
+        </span>
+      </div>
+      <p className="mt-1 text-muted">
+        {surface.length === 0
+          ? "No reachable entry point: no web app deployed beyond MYSELF, and no google.script.run calls in the HTML."
+          : `Fuzzes ${surface
+              .map((entry) =>
+                entry.kind === "web"
+                  ? `${entry.name}(${[...entry.params, ...entry.body].join(", ") || "no fields"})`
+                  : `${entry.name} via google.script.run`,
+              )
+              .join(" · ")} one field at a time, as the caller the manifest allows.`}
+      </p>
+      {groups.size > 0 ? (
+        <ul className="mt-3 flex flex-col gap-2">
+          {[...groups.values()].map(([result, ...more]) => (
+            <li key={result!.id} className="rounded-md border border-border bg-surface p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {result!.finding ? <SeverityBadge severity={result!.finding.severity} /> : null}
+                <span className="font-mono text-xs text-muted">{result!.id.replace(/^auto-/, "")}</span>
+                {more.length > 0 ? (
+                  <span className="font-mono text-xs text-muted">
+                    +{more.length} more case{more.length === 1 ? "" : "s"}
+                  </span>
+                ) : null}
+              </div>
+              <p className="mt-1 font-medium break-words">{result!.finding?.title ?? "Exploited"}</p>
+              <p className="mt-1 break-words text-muted">{result!.detail}</p>
+              <div className="mt-2 flex gap-3">
+                <button type="button" className="text-xs text-primary" onClick={() => onTrace(result!)}>
+                  Open trace
+                </button>
+                <button type="button" className="text-xs text-primary" onClick={() => onKeep(result!)}>
+                  Keep as an attack
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
   );
 }
 

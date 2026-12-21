@@ -1,0 +1,100 @@
+name: Script Range
+description: Test and pentest Google Apps Script projects in CI, with results in GitHub code scanning.
+author: duli1982
+branding:
+  icon: crosshair
+  color: red
+
+inputs:
+  path:
+    description: Folder with the Apps Script project (appsscript.json + .gs/.js/.html), or a .range.json project file. Space-separated for several.
+    required: false
+    default: "."
+  fail-on:
+    description: Fail the step when a finding is at or above this severity (critical, high, medium, low, none).
+    required: false
+    default: high
+  sarif-file:
+    description: Where to write the SARIF report.
+    required: false
+    default: script-range.sarif
+  upload-sarif:
+    description: Upload the SARIF report to GitHub code scanning (needs `security-events: write`).
+    required: false
+    default: "true"
+  static-only:
+    description: Only run the static analyzer; skip tests and attacks.
+    required: false
+    default: "false"
+
+outputs:
+  sarif-file:
+    description: Path of the SARIF report.
+    value: ${{ inputs.sarif-file }}
+  exit-code:
+    description: 0 clean, 1 findings at or above fail-on, 2 bad input.
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+
+    # The engine and CLI depend only on acorn: copy them out with a minimal
+    # package.json instead of installing the web app's dependencies.
+    - name: Install Script Range
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        dest="$RUNNER_TEMP/script-range"
+        mkdir -p "$dest/src/lib"
+        cp -r cli "$dest/"
+        cp -r src/lib/gas "$dest/src/lib/"
+        acorn="$(node -p "require('./package.json').dependencies.acorn")"
+        printf '{"type":"module","private":true,"dependencies":{"acorn":"%s"}}\n' "$acorn" > "$dest/package.json"
+        npm install --prefix "$dest" --ignore-scripts --no-audit --no-fund
+        echo "SR_HOME=$dest" >> "$GITHUB_ENV"
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        SR_PATHS: ${{ inputs.path }}
+        SR_FAIL_ON: ${{ inputs.fail-on }}
+        SR_SARIF: ${{ inputs.sarif-file }}
+        SR_STATIC: ${{ inputs.static-only }}
+      run: |
+        set +e
+        SR_CLI="$SR_HOME/cli/script-range.ts"
+        args=()
+        if [ "$SR_STATIC" = "true" ]; then args+=(--static-only); fi
+        # Word-splitting SR_PATHS is intended: several paths are space-separated.
+        # shellcheck disable=SC2086
+        node --experimental-strip-types --no-warnings "$SR_CLI" $SR_PATHS \
+          --format sarif --output "$SR_SARIF" --fail-on "$SR_FAIL_ON" "${args[@]}"
+        code=$?
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        # Markdown summary on the run page, without failing a second time.
+        # shellcheck disable=SC2086
+        node --experimental-strip-types --no-warnings "$SR_CLI" $SR_PATHS --format markdown --fail-on none "${args[@]}" \
+          >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+        exit 0
+
+    - name: Upload to code scanning
+      if: ${{ inputs.upload-sarif == 'true' && always() }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: script-range
+
+    - name: Apply fail-on
+      if: ${{ steps.scan.outputs.exit-code != '0' }}
+      shell: bash
+      env:
+        SR_CODE: ${{ steps.scan.outputs.exit-code }}
+        SR_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        if [ "$SR_CODE" = "2" ]; then echo "::error::Script Range could not read the input"; else echo "::error::Script Range found issues at $SR_FAIL_ON or above"; fi
+        exit "$SR_CODE"

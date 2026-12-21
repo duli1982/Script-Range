@@ -5,6 +5,9 @@
   "private": true,
   "sideEffects": false,
   "type": "module",
+  "bin": {
+    "script-range": "cli/script-range.ts"
+  },
   "engines": {
     "node": ">=22.19"
   },
@@ -15,7 +18,8 @@
     "deploy": "npm run build && cf deploy --prebuilt",
     "cf-typegen": "cf workers types",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --no-warnings --test \"src/**/*.test.ts\"",
+    "test": "node --experimental-strip-types --no-warnings --test \"src/**/*.test.ts\" \"cli/**/*.test.ts\"",
+    "scan": "node --experimental-strip-types --no-warnings cli/script-range.ts",
     "lint": "eslint .",
     "format": "prettier --write .",
     "check": "npm run typecheck && npm run lint && npm test",
@@ -27,7 +31,6 @@
     "@tanstack/react-router": "^1.170.0",
     "@tanstack/react-start": "^1.168.60",
     "acorn": "^8.19.2",
-    "acorn-walk": "^8.3.5",
     "clsx": "^2.1.1",
     "lucide-react": "^0.510.0",
     "react": "^19.2.0",

@@ -62,7 +62,13 @@ export type DetectorId =
   | "eval"
   | "unauth-mutation"
   | "secret-log"
-  | "formula-injection";
+  | "formula-injection"
+  | "clickjacking"
+  | "oauth-token-leak"
+  | "trigger-install"
+  | "mail-flood"
+  | "open-redirect"
+  | "exfil";
 
 export type TestCase = {
   id: string;

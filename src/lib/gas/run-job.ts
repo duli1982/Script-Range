@@ -1,4 +1,6 @@
+import { generateAttacks } from "./autopwn.ts";
 import { runCase } from "./evaluate.ts";
+import { htmlFilesOf } from "./import-folder.ts";
 import type { AttackCase, CaseResult, Fixture, Outcome, Project, SessionIdentity, TestCase } from "./types.ts";
 
 /** An outcome for a case that never produced one (timed out, sandbox died). */
@@ -46,11 +48,20 @@ export type Job = {
   htmlFiles?: Record<string, string>;
 };
 
+/**
+ * The cases one run executes. Pentest runs add the auto-generated attacks
+ * (see autopwn.ts) after the hand-written ones.
+ */
 export function casesFor(project: Project, mode: "tests" | "attacks" | "all"): JobCase[] {
   const tests: JobCase[] =
     mode === "attacks" ? [] : project.tests.map((test) => ({ ...test, kind: "test" as const }));
   const attacks: JobCase[] =
-    mode === "tests" ? [] : project.attacks.map((attack) => ({ ...attack, kind: "attack" as const }));
+    mode === "tests"
+      ? []
+      : [...project.attacks, ...generateAttacks(project, htmlFilesOf(project.files) ?? {})].map((attack) => ({
+          ...attack,
+          kind: "attack" as const,
+        }));
   return [...tests, ...attacks];
 }
 

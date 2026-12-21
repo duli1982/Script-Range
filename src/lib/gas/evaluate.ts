@@ -1,5 +1,5 @@
 import type { AttackCase, DetectorId, Expectation, Finding, Fixture, Outcome, TestCase } from "./types.ts";
-import { executeEntry } from "./runtime.ts";
+import { executeEntry, OAUTH_TOKEN } from "./runtime.ts";
 import type { SessionIdentity } from "./types.ts";
 
 export function returnedBlob(outcome: Outcome): string {
@@ -99,12 +99,21 @@ export function detectAttack(
   outcome: Outcome,
   probe: string | undefined,
   fixture: Fixture,
+  entry = "",
 ): Finding | null {
   const blob = returnedBlob(outcome);
   const logText = outcome.logs.map((line) => line.message).join("\n");
 
   if (detector === "xss") {
     if (!probe) return null;
+    // doGet/doPost output reaches a browser as HTML only through HtmlService;
+    // TextOutput is served as text and a bare return value is not served at
+    // all. Other functions answer google.script.run, whose result client code
+    // often drops into innerHTML, so their plain values still count.
+    const returned = outcome.returned as { __gas?: string } | null;
+    const webEntry = entry === "doGet" || entry === "doPost";
+    if (webEntry && returned?.__gas !== "HtmlOutput") return null;
+    if (!webEntry && returned?.__gas !== undefined && returned.__gas !== "HtmlOutput") return null;
     if (blob.includes(probe) && /<|>|onerror|javascript:/i.test(probe)) {
       return dynamic(
         "xss",
@@ -231,7 +240,109 @@ export function detectAttack(
     );
   }
 
+  if (detector === "clickjacking") {
+    const output = outcome.returned as { __gas?: string; xframe?: string } | null;
+    if (output?.__gas !== "HtmlOutput" || output.xframe !== "ALLOWALL") return null;
+    return dynamic(
+      "clickjacking",
+      "medium",
+      "The page can be framed by any site",
+      "The response was served with XFrameOptionsMode.ALLOWALL. A hostile page can load it in an invisible frame and steer the signed-in user's clicks.",
+      "Leave the default X-Frame-Options unless embedding is required, and then only on pages with no state-changing buttons.",
+    );
+  }
+
+  if (detector === "oauth-token-leak") {
+    const places: string[] = [];
+    if (blob.includes(OAUTH_TOKEN)) places.push("the response");
+    if (logText.includes(OAUTH_TOKEN)) places.push("the log");
+    if (outcome.emails.some((mail) => `${mail.body} ${mail.htmlBody ?? ""}`.includes(OAUTH_TOKEN))) places.push("an email");
+    const foreign = outcome.fetches.filter(
+      (fetch) => `${fetch.url} ${fetch.body ?? ""}`.includes(OAUTH_TOKEN) && !isGoogleHost(hostOf(fetch.url)),
+    );
+    if (foreign.length > 0) places.push(`a request to ${foreign.map((fetch) => hostOf(fetch.url)).join(", ")}`);
+    if (places.length === 0) return null;
+    return dynamic(
+      "oauth-token-leak",
+      "critical",
+      "The owner's OAuth token left the script",
+      `ScriptApp.getOAuthToken() reached ${places.join(", ")}. Whoever holds it acts as the owner with every scope on the manifest for up to an hour.`,
+      "Use the token only in Authorization headers to *.googleapis.com. Never return, log, email or forward it.",
+    );
+  }
+
+  if (detector === "trigger-install") {
+    if (outcome.triggers.length === 0) return null;
+    return dynamic(
+      "trigger-install",
+      "high",
+      "A caller installed a trigger",
+      `Created ${outcome.triggers.map((trigger) => `${trigger.handler} (${trigger.type})`).join(", ")}. Triggers keep running as the owner after the request ends.`,
+      "Create triggers from the editor or an owner-only menu, never from a web request.",
+    );
+  }
+
+  if (detector === "mail-flood") {
+    if (outcome.emails.length < MAIL_FLOOD) return null;
+    const recipients = new Set(outcome.emails.map((mail) => mail.to)).size;
+    return dynamic(
+      "mail-flood",
+      "medium",
+      "One request sent a burst of email",
+      `${outcome.emails.length} emails to ${recipients} recipient(s) from a single call. Repeated calls burn the owner's daily quota and can get the account flagged for spam.`,
+      "Rate-limit with CacheService or LockService, and cap recipients per request.",
+    );
+  }
+
+  if (detector === "open-redirect") {
+    if (!probe) return null;
+    const at = blob.indexOf(probe);
+    if (at < 0) return null;
+    const before = blob.slice(Math.max(0, at - 160), at);
+    if (!/location(?:\.href)?\s*=|location\.(?:assign|replace)\(|window\.open\(|http-equiv=\\?["']?refresh|href=\\?["']?$|url=\\?["']?$/i.test(before)) {
+      return null;
+    }
+    return dynamic(
+      "open-redirect",
+      "medium",
+      "The page redirects to an address the caller chose",
+      `The probe ${probe} ended up as a navigation target in the response.`,
+      "Redirect only to paths on an allowlist; never to a URL taken from the request.",
+    );
+  }
+
+  if (detector === "exfil") {
+    const valuables = [...fixture.secrets, ...fixture.sensitiveMarkers, OAUTH_TOKEN].filter(Boolean);
+    const leaks = outcome.fetches.flatMap((fetch) => {
+      const host = hostOf(fetch.url);
+      if (host && fixture.allowHosts.includes(host)) return [];
+      const text = `${fetch.url} ${fetch.body ?? ""}`;
+      const carried = valuables.filter((value) => text.includes(value));
+      return carried.length > 0 ? [`${host ?? fetch.url} ← ${carried.map(mask).join(", ")}`] : [];
+    });
+    if (leaks.length === 0) return null;
+    return dynamic(
+      "exfil",
+      "critical",
+      "Sensitive data was sent to another host",
+      leaks.join(" · "),
+      "Send secrets and personal data only to allowlisted hosts. Treat any URL from a request or a sheet cell as hostile.",
+    );
+  }
+
   return null;
+}
+
+/** Emails from one request that count as a flood. */
+const MAIL_FLOOD = 10;
+
+function isGoogleHost(host: string | null): boolean {
+  return Boolean(host && (host === "googleapis.com" || host.endsWith(".googleapis.com") || host.endsWith(".google.com")));
+}
+
+/** Show enough of a secret to recognise it, not to reuse it. */
+function mask(value: string): string {
+  return value.length <= 8 ? `${value.slice(0, 2)}…` : `${value.slice(0, 6)}…`;
 }
 
 function dynamic(rule: string, severity: Finding["severity"], title: string, detail: string, fix: string): Finding {
@@ -277,7 +388,7 @@ export function runCase(
   }
 
   const attack = item as AttackCase;
-  const finding = detectAttack(attack.detector, outcome, attack.probe, merged);
+  const finding = detectAttack(attack.detector, outcome, attack.probe, merged, attack.entry);
   if (outcome.error && !finding) {
     return {
       pass: true,
