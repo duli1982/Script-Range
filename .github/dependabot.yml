@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      tanstack:
+        patterns: ["@tanstack/*"]
+      lint:
+        patterns: ["eslint*", "@eslint/*", "typescript-eslint", "prettier", "globals"]
+      cloudflare:
+        patterns: ["cf", "@cloudflare/*"]
+    open-pull-requests-limit: 10
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
