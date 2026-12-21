@@ -4,14 +4,16 @@ node_modules/
 
 # Build output
 .vercel/
+.cloudflare/
+.wrangler/
 .output/
 dist/
 .tanstack/
 .nitro/
 
-# Grok Build sandbox files: keep only the app env the dev/build scripts read
-.grok/*
-!.grok/app-env.json
+# Grok Build sandbox leftovers
+.grok/
+AGENTS.md
 
 # Local tooling and scratch output
 .claude/
@@ -22,6 +24,7 @@ screenshots/*
 
 # Environment and secrets
 .env
+.dev.vars*
 .env.*
 !.env.example
 

@@ -132,6 +132,14 @@ export type Outcome = {
   evalCalls: number;
   evalCodes: string[];
   mutated: boolean;
+  /** Triggers the run installed (ScriptApp.newTrigger(...).create()). */
+  triggers: { handler: string; type: string }[];
+  /** Apps Script APIs the script called that the range does not mock yet. */
+  unsupported: string[];
+  /** Top-level script functions that ran at least once (coverage). */
+  called: string[];
+  /** Files moved to the trash. */
+  trashed: string[];
 };
 
 export type Finding = {
